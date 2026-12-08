@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0
+- **The map no longer flashes.** It moves on only once a frame is really on the screen, and its time and the graph's
+  cursor change with it, so they always match. Before, it changed every two seconds by the clock while the picture lagged,
+  and the picture and the badge drifted apart.
+- **A missing radar frame no longer clears the map to grey.** The screen clears the whole map when Buienradar has no
+  picture for one frame. Now the map goes straight back to the last frame that showed, and it skips the missing one
+  while the same frames play.
+- **Less redrawing.** A new frame redraws only the map, its badge and the thin cursor, not the graph's bars, hours and
+  scale. On a 4-inch RGB panel, that is much less tearing.
+- **The tile's map stands still while the card is open**, so the card's frames get the whole connection.
+- **New option: Frames**, every 5 or every 10 minutes. Every 10 is half as many pictures for a slow screen or network.
+- **Time per frame** now counts from when the frame shows, so a slow fetch never piles up behind the next one.
+
 ## 0.6.0
 - **Your home, without typing coordinates.** A new option, **Place**, takes a zone, a person or a device tracker of
   Home Assistant, and is your home zone by default. Choose a person and the rain follows them. Typed coordinates still

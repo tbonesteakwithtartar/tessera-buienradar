@@ -11,6 +11,7 @@ struct Handoff {
   bool known = false;  // the tile knew its place
   int frame = 0;      // the map's frame, 0 for now
   int pace = 2;       // seconds per frame
+  int step = 1;       // frames on per step: 1 (five minutes) or 2 (ten)
   char problem[96] = {};   // what to type for the place, when Buienradar would not take it as typed
 };
 
@@ -34,12 +35,15 @@ class Buienradar : public Component, public tessera::Plugin {
   // Asks Buienradar for the forecast of every place a tile or the card shows, and takes its answers (buienradar.cpp).
   void on_interval(uint32_t now_ms) override;
   void on_message(JsonObjectConst message) override;
+  void on_cards_closed() override { card_open = false; }
 
   void set_bar_when(select::Select *s) { bar_when_ = s; }
   void set_bar_words(select::Select *s) { bar_words_ = s; }
 
   Handoff handoff;
   Latest latest;
+  // The card is over the page: the tiles' maps stand still, so the card's frames get the app's whole attention.
+  bool card_open = false;
 
  protected:
   tessera::BarItem bar() const;

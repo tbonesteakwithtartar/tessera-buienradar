@@ -4,8 +4,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "esphome/core/hal.h"
+#include "esphome/core/log.h"
 
 namespace esphome::buienradar {
 
@@ -33,6 +35,9 @@ static constexpr float RAIN = 0.1f;
 static constexpr int RUN_BEHIND = 2;
 static constexpr int FIRST_FRAME = -2, LAST_FRAME = 24 - RUN_BEHIND;
 static constexpr uint32_t LAG = 600;
+static constexpr int FRAMES = LAST_FRAME - FIRST_FRAME + 1;
+// The longest the map waits for a frame it asked before it tries the next one (a page out of sight, the app busy).
+static constexpr uint32_t WAIT_MS = 15000;
 
 // The map: Buienradar's own background for its radar, the very area of the radar frames (longitude 0 to 10, latitude
 // 49.5 to 54.8, in Web Mercator), 1058 by 916 pixels as the frames are 1058 by 915. Its radar page names it
@@ -428,10 +433,7 @@ class Graph {
     const bool now_in = now && now >= t0_ && now < t1_;
     shown(now_, now_in);
     if (now_in) lv_obj_set_pos(now_, x_of(now), y_);
-    // A frame before the graph's first bar stands at its start.
-    const bool cursor_in = cursor && cursor < t1_;
-    shown(cursor_, cursor_in);
-    if (cursor_in) lv_obj_set_pos(cursor_, std::min(x_ + w_ - 2, std::max(x_, cursor < t0_ ? x_ : x_of(cursor))), y_);
+    move_cursor(cursor);
     if (!axis_) return;
     // The whole hours of the screen's own clock the graph spans (21:00, 22:00), each centred under its moment; one
     // that would stick out of the graph is left out rather than shifted off its hour.
@@ -451,6 +453,15 @@ class Graph {
       ui::set_text(l, words);
       lv_obj_set_pos(l, at, y_ + gh_);
     }
+  }
+
+  // The cursor alone, at the map's moment (0: none). A new frame on the map moves only this thin line, not the bars,
+  // the hours and the scale: on a panel that redraws what changed, that is a sliver instead of the whole graph.
+  void move_cursor(uint32_t t) {
+    if (!cursor_) return;
+    const bool in = t && t1_ > t0_ && t < t1_;   // a frame before the first bar stands at the graph's start
+    shown(cursor_, in);
+    if (in) lv_obj_set_pos(cursor_, std::min(x_ + w_ - 2, std::max(x_, t < t0_ ? x_ : x_of(t))), y_);
   }
 
   void colors() {
@@ -489,7 +500,15 @@ class Graph {
 };
 
 // ---- The map: Buienradar's background, the radar frame over it, a dot at the place, the frame's time in a corner ----
-
+//
+// The map also plays the frames, and it plays what the screen shows rather than what a clock says. The app sends a
+// tile's places as one picture (the background and the radar together), so every frame is a round to the app and back,
+// and when the app has no picture for one frame, the screen clears both places to their blocks. Hence:
+// - a frame is asked (`ask`), and the pace counts from when it is on the glass (on_picture), so the badge, the graph's
+//   cursor and the picture always agree and a slow round never piles up behind the next one;
+// - a frame the app had no picture for is skipped while the same frames play, and the map asks again at once for the
+//   last frame that showed, which the screen's store still has, instead of standing as grey blocks;
+// - the radar's place has no block of its own (Placeholder::NONE): it lies over the map, and a block would hide it.
 class Map {
  public:
   // The largest map of the background's proportions within `room_w` by `room_h`, at x, y.
@@ -507,7 +526,7 @@ class Map {
     lv_obj_set_pos(background_, x_, y_);
     lv_obj_set_size(background_, w_, h_);
     // The radar lies over the background, in the same place: a place made later is painted over the ones before it.
-    radar_ = ui::picture(parent);
+    radar_ = ui::picture(parent, tessera::Placeholder::NONE);
     lv_obj_set_style_radius(radar_, 0, 0);
     lv_obj_set_pos(radar_, x_, y_);
     lv_obj_set_size(radar_, w_, h_);
@@ -525,6 +544,7 @@ class Map {
     badge_ = ui::block(parent, theme::CAMERA_PAGE);
     badge_text_ = ui::label(badge_, Font::BODY, theme::CAMERA_INK);
     lv_obj_set_pos(badge_text_, ui::px(6), 0);
+    shown(badge_, false);
     ui::set_picture(background_, BACKGROUND, Fit::COVER);
     colors();
   }
@@ -542,14 +562,72 @@ class Map {
     lv_obj_set_pos(dot_, cx - dot_d_ / 2, cy - dot_d_ / 2);
   }
 
-  void show(const tessera::Plugin *p, uint32_t newest, int frame, uint32_t now) {
-    if (!newest) {
+  // Asks for frame `frame` of `newest`. The picture on the glass stays until the next one is there.
+  void ask(uint32_t newest, int frame) {
+    if (newest != newest_) {
+      newest_ = newest;
+      missing_ = 0;   // other frames: each gets its chance again
+    }
+    const std::string url = frame_url(newest, frame);
+    if (std::string_view(url) == std::string_view(asked_)) return;
+    asked_.assign(url.data(), url.size());
+    asked_t_ = frame_time(newest, frame);
+    waiting_ = true;
+    since_ = esphome::millis();
+    ui::set_picture(radar_, url, Fit::COVER);
+  }
+
+  // What came of a picture. True when the moment on the glass changed (the badge and the cursor follow it).
+  bool picture(lv_obj_t *place, tessera::PictureState state) {
+    if (place != radar_ || !radar_) return false;   // the background's own news changes nothing here
+    since_ = esphome::millis();
+    waiting_ = false;
+    if (state == tessera::PictureState::SHOWN) {
+      const bool changed = !showing_ || shown_t_ != asked_t_;
+      showing_ = true;
+      shown_t_ = asked_t_;
+      good_ = asked_;
+      good_t_ = asked_t_;
+      return changed;
+    }
+    // No picture at that address (not published yet, or gone): skip it from now on, and put the last frame that
+    // showed back at once. The screen cleared the places when the frame failed; the store has the one before.
+    if (newest_ && asked_t_ >= frame_time(newest_, FIRST_FRAME)) {
+      const int frame = static_cast<int>((static_cast<int64_t>(asked_t_) - static_cast<int64_t>(newest_)) / STEP);
+      if (frame >= FIRST_FRAME && frame <= LAST_FRAME) missing_ |= 1u << (frame - FIRST_FRAME);
+    }
+    ESP_LOGD("buienradar", "no radar frame at %s, back to the last one", asked_.c_str());
+    if (!good_.empty() && good_ != asked_) {
+      asked_ = good_;
+      asked_t_ = good_t_;
+      ui::set_picture(radar_, std::string(good_.data(), good_.size()), Fit::COVER);
+    }
+    return false;
+  }
+
+  // Whether the frame on the glass has stood `hold_ms`, so the next one may be asked. A frame that does not come within
+  // WAIT_MS (a page out of sight, the app busy) lets the next one be tried.
+  bool due(uint32_t hold_ms) const {
+    const uint32_t gone = esphome::millis() - since_;
+    return waiting_ ? gone >= WAIT_MS : gone >= hold_ms;
+  }
+  bool missing(int frame) const {
+    return frame >= FIRST_FRAME && frame <= LAST_FRAME && (missing_ >> (frame - FIRST_FRAME)) & 1u;
+  }
+  bool waiting() const { return waiting_; }
+  // The moment the glass shows, 0 before the first frame came.
+  uint32_t shown_time() const { return showing_ ? shown_t_ : 0; }
+
+  // The badge: the moment on the glass against the clock.
+  void badge(const tessera::Plugin *p, uint32_t now) {
+    if (!badge_) return;
+    if (!showing_) {
       shown(badge_, false);
       return;
     }
-    ui::set_picture(radar_, frame_url(newest, frame), Fit::COVER);
-    const uint32_t t = frame_time(newest, frame);
-    const std::string words = tessera::clock_text(t) + "  " + relative(p, t, now);
+    const std::string words = tessera::clock_text(shown_t_) + "  " + relative(p, shown_t_, now);
+    if (std::string_view(words) == std::string_view(badge_words_)) return;
+    badge_words_.assign(words.data(), words.size());
     ui::set_text(badge_text_, words);
     const int lh = ui::line_height(Font::BODY), w = std::min(w_ - ui::px(8), ui::text_width(words, Font::BODY) + ui::px(12));
     lv_obj_set_size(badge_, w, lh + ui::px(2));
@@ -576,7 +654,29 @@ class Map {
   int x_ = 0, y_ = 0, w_ = 2, h_ = 2, ring_d_ = 6, dot_d_ = 4;
   lv_obj_t *background_ = nullptr, *radar_ = nullptr, *ring_ = nullptr, *dot_ = nullptr, *badge_ = nullptr,
            *badge_text_ = nullptr;
+  tessera::Text asked_, good_, badge_words_;   // in PSRAM, as the plugin rules ask of a tile's texts
+  uint32_t newest_ = 0, asked_t_ = 0, shown_t_ = 0, good_t_ = 0, since_ = 0;
+  uint32_t missing_ = 0;   // frames of `newest_` the app had no picture for: bit frame - FIRST_FRAME
+  bool waiting_ = false, showing_ = false;
 };
+
+// The next frame to ask after `frame`: the next of first, first + step, first + 2 step ... (so every ten minutes still
+// passes now, frame 0), from `first` again after LAST_FRAME; frames the map found missing are passed over. `frame`
+// itself when every other is missing.
+static int next_frame(const Map &map, int frame, int first, int step) {
+  int f = std::max(frame, first);
+  for (int tries = 0; tries < FRAMES; ++tries) {
+    f = first + ((f - first) / step + 1) * step;
+    if (f > LAST_FRAME) f = first;
+    if (!map.missing(f)) return f;
+  }
+  return frame;
+}
+// A moment as the nearest frame of `newest`, within the frames there are.
+static int frame_of(uint32_t newest, uint32_t t) {
+  const int64_t d = static_cast<int64_t>(t) - static_cast<int64_t>(newest);
+  return static_cast<int>(std::max<int64_t>(FIRST_FRAME, std::min<int64_t>(LAST_FRAME, (d + (d >= 0 ? 150 : -150)) / 300)));
+}
 
 // ---- The tile ----
 
@@ -599,6 +699,9 @@ class RainTile : public tessera::Tile {
     pace_ = std::max(1, std::min(10, c.options["pace"] | 2));
     const std::string play = c.options["play"] | "all";
     play_ = play == "still" ? Play::STILL : play == "forecast" ? Play::FORECAST : Play::ALL;
+    // Every frame (five minutes) or every other (ten): half the rounds to the app for the same two and a half hours.
+    const std::string every = c.options["every"] | "5";
+    step_ = every == "10" ? 2 : 1;
     // Without the graph, the map alone takes any tile of 2x2 or more (on a screen with pictures; else the graph stays).
     const bool graph = c.options["graph"] | true;
     map_ = (c.options["map"] | true) && ui::pictures() &&
@@ -701,18 +804,22 @@ class RainTile : public tessera::Tile {
                           : forecast_.radar            ? forecast_.radar
                                                        : newest_frame(epoch);
     if (newest != newest_) {
+      // The frames move on by five minutes: the map keeps the moment it shows, now a frame earlier in the list.
+      const uint32_t at = map_ ? map_view_.shown_time() : 0;
       newest_ = newest;
+      frame_ = at ? frame_of(newest_, at) : first();
+      if (frame_ < first()) frame_ = first();
+      if (map_ && newest_) map_view_.ask(newest_, play_ == Play::STILL ? 0 : frame_);
       changed = true;
     }
-    // The map plays by itself: a frame every `pace` seconds, twice as long on now and on the last frame.
-    if (map_ && play_ != Play::STILL && newest_) {
-      const uint32_t ms = esphome::millis();
-      if (!moved_) moved_ = ms;
-      const uint32_t hold = static_cast<uint32_t>(pace_) * 1000u * ((frame_ == 0 || frame_ == LAST_FRAME) ? 2u : 1u);
-      if (ms - moved_ >= hold) {
-        frame_ = frame_ >= LAST_FRAME ? first() : frame_ + 1;
-        moved_ = ms;
-        changed = true;
+    // The map plays by itself: the next frame once this one has been on the glass `pace` seconds, twice as long on now
+    // and on the last. Still while the card is open over it: the card plays the same frames, and two players would
+    // halve the pace of both.
+    if (map_ && newest_ && play_ != Play::STILL && !plugin_->card_open) {
+      const uint32_t hold = static_cast<uint32_t>(pace_) * 1000u * ((frame_ == 0 || frame_ >= LAST_FRAME - step_ + 1) ? 2u : 1u);
+      if (map_view_.due(hold)) {
+        frame_ = next_frame(map_view_, frame_, first(), step_);
+        map_view_.ask(newest_, frame_);
       }
     }
     if (epoch / 60 != minute_) {
@@ -720,6 +827,11 @@ class RainTile : public tessera::Tile {
       changed = true;
     }
     if (changed) paint();
+  }
+
+  // A frame on the glass: the badge and the graph's cursor follow it, and nothing else is drawn again.
+  void on_picture(lv_obj_t *place, tessera::PictureState state) override {
+    if (map_ && map_view_.picture(place, state)) show_frame();
   }
 
   void on_theme() override {
@@ -733,8 +845,10 @@ class RainTile : public tessera::Tile {
     plugin_->handoff.latitude = latitude_;
     plugin_->handoff.longitude = longitude_;
     plugin_->handoff.known = known_;
-    plugin_->handoff.frame = map_ ? frame_ : 0;
+    const uint32_t at = map_ ? map_view_.shown_time() : 0;
+    plugin_->handoff.frame = at && newest_ ? frame_of(newest_, at) : 0;
     plugin_->handoff.pace = pace_;
+    plugin_->handoff.step = step_;
     snprintf(plugin_->handoff.problem, sizeof(plugin_->handoff.problem), "%s", problem_);
     // No title of its own: Tessera titles the card with the tile's name, as it does its own cards.
     tessera::open_card(plugin_->plugin_id(), "radar", "", tile_);
@@ -811,9 +925,13 @@ class RainTile : public tessera::Tile {
       ui::set_text(sub_, sub);
       if (fit_words_) place_words(s.head, sub);
     }
-    const uint32_t cursor = map_ && newest_ ? frame_time(newest_, frame_) : 0;
-    graph_.paint(plugin_, forecast_, now_, cursor);
-    if (map_) map_view_.show(plugin_, newest_, frame_, now_);
+    graph_.paint(plugin_, forecast_, now_, map_ ? map_view_.shown_time() : 0);
+    if (map_) map_view_.badge(plugin_, now_);
+  }
+
+  void show_frame() {
+    graph_.move_cursor(map_view_.shown_time());
+    map_view_.badge(plugin_, now_);
   }
 
   Buienradar *plugin_;
@@ -830,8 +948,8 @@ class RainTile : public tessera::Tile {
   int words_x_ = 0, words_y_ = 0;
   Font big_ = Font::BODY_LARGE;
   int width_ = 1, height_ = 1;
-  int frame_ = 0;
-  uint32_t now_ = 0, newest_ = 0, minute_ = 0, moved_ = 0;
+  int frame_ = 0, step_ = 1;   // step_: frames on per step, 1 (five minutes) or 2 (ten)
+  uint32_t now_ = 0, newest_ = 0, minute_ = 0;
   Forecast forecast_;
   Graph graph_;
   Map map_view_;
@@ -845,9 +963,12 @@ class RainTile : public tessera::Tile {
 class RadarCard : public tessera::Card {
  public:
   explicit RadarCard(Buienradar *plugin) : plugin_(plugin) {}
+  ~RadarCard() override { plugin_->card_open = false; }
 
   void open(const tessera::CardContext &c) override {
     const Handoff &from = plugin_->handoff;
+    plugin_->card_open = true;   // the tile under it stands still while the card plays
+    step_ = std::max(1, std::min(2, from.step));
     // The tile's place: the card asks for its forecast as the tile does, and has the tile's at once.
     known_ = from.known;
     if (known_) {
@@ -988,22 +1109,27 @@ class RadarCard : public tessera::Card {
                           : forecast_.radar            ? forecast_.radar
                                                        : newest_frame(epoch);
     if (newest != newest_) {
+      // Another newest frame keeps the moment the card shows (the first time: the tile's frame).
+      const uint32_t at = has_map_ ? map_view_.shown_time() : 0;
+      if (at) frame_ = frame_of(newest, at);
       newest_ = newest;
+      if (has_map_ && newest_) map_view_.ask(newest_, frame_);
       changed = true;
     }
-    if (playing_ && newest_) {
-      const uint32_t ms = esphome::millis();
-      if (ms - moved_ >= static_cast<uint32_t>(pace_) * 1000u) {
-        frame_ = frame_ >= LAST_FRAME ? FIRST_FRAME : frame_ + 1;
-        moved_ = ms;
-        changed = true;
-      }
+    // Playing: the next frame once this one has been on the glass `pace` seconds.
+    if (has_map_ && playing_ && newest_ && map_view_.due(static_cast<uint32_t>(pace_) * 1000u)) {
+      frame_ = next_frame(map_view_, frame_, FIRST_FRAME, step_);
+      map_view_.ask(newest_, frame_);   // the words follow once it shows (on_picture)
     }
     if (epoch / 60 != minute_) {
       minute_ = epoch / 60;
       changed = true;
     }
     if (changed) paint();
+  }
+
+  void on_picture(lv_obj_t *place, tessera::PictureState state) override {
+    if (has_map_ && map_view_.picture(place, state)) show_frame();
   }
 
   void on_theme() override {
@@ -1023,8 +1149,7 @@ class RadarCard : public tessera::Card {
     if (p.x < 0) return;
     if (graph_.hit(p)) {
       // The moment under the finger, as the nearest frame.
-      const int64_t d = static_cast<int64_t>(graph_.time_at(p.x)) - static_cast<int64_t>(newest_);
-      frame_ = static_cast<int>(std::max<int64_t>(FIRST_FRAME, std::min<int64_t>(LAST_FRAME, (d + (d >= 0 ? 150 : -150)) / 300)));
+      frame_ = frame_of(newest_, graph_.time_at(p.x));
       playing_ = false;
     } else if (const int k = key_at(p); k >= 0) {
       if (k == 0) {
@@ -1032,17 +1157,17 @@ class RadarCard : public tessera::Card {
         playing_ = false;
       } else if (k == 1) {
         playing_ = !playing_;
-        moved_ = esphome::millis();
       } else if (k == 2) {
         frame_ = std::min(LAST_FRAME, frame_ + 1);
         playing_ = false;
       }
     } else if (map_view_.hit(p)) {
       playing_ = !playing_;
-      moved_ = esphome::millis();
     } else {
       return;
     }
+    // A step by hand asks for its frame at once; the words show the moment chosen while it comes.
+    map_view_.ask(newest_, frame_);
     paint();
   }
 
@@ -1051,11 +1176,25 @@ class RadarCard : public tessera::Card {
     const Summary s = summarise(plugin_, forecast_, now_);
     const char *problem = plugin_->handoff.problem;
     ui::set_text(head_, problem[0] ? std::string(problem) : s.sub.empty() ? s.head : s.head + ". " + s.sub);
-    uint32_t cursor = 0;
-    if (has_map_ && newest_) {
-      cursor = frame_time(newest_, frame_);
+    graph_.paint(plugin_, forecast_, now_, moment());
+    if (!has_map_) return;
+    ui::set_text(icons_[1], ui::icon(playing_ ? ICON_PAUSE : ICON_PLAY));
+    show_frame();
+  }
+
+  // The moment the card speaks of: while it plays, the one on the glass; stopped, the one chosen by hand, at once.
+  uint32_t moment() const {
+    if (!has_map_ || !newest_) return 0;
+    const uint32_t on_glass = map_view_.shown_time();
+    return playing_ && on_glass ? on_glass : frame_time(newest_, frame_);
+  }
+
+  // A frame on the glass: the moment's words, the badge and the cursor, not the graph's bars.
+  void show_frame() {
+    if (!has_map_) return;
+    const uint32_t cursor = moment();
+    if (cursor) {
       ui::set_text(time_, tessera::clock_text(cursor));
-      // The moment against now, and the rain then at the place: "+15 min · 0.4 mm/h".
       std::string when = relative(plugin_, cursor, now_);
       if (forecast_.covers(cursor)) {
         const float mm = forecast_.mm[forecast_.index(cursor)];
@@ -1064,16 +1203,15 @@ class RadarCard : public tessera::Card {
                                                  : std::string(plugin_->text("dry")));
       }
       ui::set_text(when_, when);
-      ui::set_text(icons_[1], ui::icon(playing_ ? ICON_PAUSE : ICON_PLAY));
-      map_view_.show(plugin_, newest_, frame_, now_);
     }
-    graph_.paint(plugin_, forecast_, now_, cursor);
+    map_view_.badge(plugin_, now_);
+    graph_.move_cursor(cursor);
   }
 
   Buienradar *plugin_;
-  int frame_ = 0, pace_ = 2, key_ = 1, keys_x_ = 0, keys_y_ = 0;
+  int frame_ = 0, pace_ = 2, step_ = 1, key_ = 1, keys_x_ = 0, keys_y_ = 0;
   bool has_map_ = false, playing_ = true;   // the card plays when it opens, as the tile's map does
-  uint32_t now_ = 0, newest_ = 0, minute_ = 0, moved_ = 0;
+  uint32_t now_ = 0, newest_ = 0, minute_ = 0;
   bool known_ = false;
   char lat_[12] = {}, lon_[12] = {};   // the place as Buienradar takes it
   const Place *seen_ = nullptr;

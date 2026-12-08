@@ -1,5 +1,10 @@
 # Buienradar
 
+> A fork of [Heronimonimo/tessera-buienradar](https://github.com/Heronimonimo/tessera-buienradar) with smoother map
+> playback: no grey flashes when a radar frame is missing, the badge and cursor always match the picture, and much
+> less redrawing per frame. See [CHANGELOG.md](CHANGELOG.md), 0.7.0. It keeps the plugin id `buienradar`, so a screen
+> with the original's tile switches over in the plugin's details and keeps its tiles.
+
 The rain of the next two hours at one place in the Netherlands or Belgium, from [Buienradar](https://www.buienradar.nl).
 
 - **Every tile** shows Buienradar's rain graph for the place: a bar for every five minutes, from about twenty minutes
@@ -20,7 +25,8 @@ A screen without pictures (the CYD, the Waveshare 3.5-inch, the Hosyond 4-inch) 
    them (a person's place moves the tile's place at most once a kilometre). For a place Home Assistant does not know,
    type its **Latitude** and **Longitude** instead, such as `52.09` and `5.12`; typed coordinates win when both are
    filled in. The place must lie in the Netherlands or Belgium. The graph and the dot on the map both use it.
-4. Choose what the map plays, and how long each frame stays.
+4. Choose what the map plays, how long each frame stays, and whether it shows a frame every 5 or every 10 minutes
+   (10 is smoother on a slow network or a busy screen).
 
 ## Good to know
 
