@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.0
+- **New default play: Next hour, then still.** Every 15 minutes the tile's map plays from now to an hour ahead once,
+  every ten minutes (7 frames), then stays on now and follows the newest radar. Every frame is a picture to download,
+  and on a large ESP32-S3 RGB panel (the Waveshare 7B) a download makes the picture shift and double for a moment.
+  This mode loads about one picture a minute on average instead of one every two or three seconds. The other play
+  modes still play all the time; tapping the tile opens the full animation.
+
 ## 0.7.0
 - **The map no longer flashes.** It moves on only once a frame is really on the screen, and its time and the graph's
   cursor change with it, so they always match. Before, it changed every two seconds by the clock while the picture lagged,

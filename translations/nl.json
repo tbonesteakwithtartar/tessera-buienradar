@@ -51,7 +51,7 @@
     "graph": "Grafiek op de tegel",
     "graph_hint": "Uit: een tegel van 2x2 of groter toont alleen de bewegende radarkaart, zo groot als past. De grafiek blijft op de kaart die een tik opent, en op een scherm zonder afbeeldingen.",
     "play": "Kaart speelt",
-    "play_hint": "Welke beelden de kaart op de tegel vanzelf afspeelt.",
+    "play_hint": "Welke beelden de kaart van de tegel zelf afspeelt. Komend uur, dan stil: elk kwartier speelt de kaart één keer van nu tot een uur vooruit en blijft dan op nu staan. De minste plaatjes om te laden, dus het minste haperen op grote schermen. De andere spelen steeds door. Tik op de tegel voor de hele animatie.",
     "play_all": "Laatste half uur en verwachting",
     "play_forecast": "Alleen de verwachting",
     "play_still": "Staat stil op nu",
@@ -66,6 +66,7 @@
     "every": "Beelden",
     "every_hint": "Elke vijf minuten, of elke tien: half zoveel plaatjes voor het scherm om op te halen, zodat de kaart soepeler loopt op een traag netwerk of een druk scherm.",
     "every_5": "Elke 5 minuten",
-    "every_10": "Elke 10 minuten"
+    "every_10": "Elke 10 minuten",
+    "play_hour": "Komend uur, dan stil (soepelst)"
   }
 }

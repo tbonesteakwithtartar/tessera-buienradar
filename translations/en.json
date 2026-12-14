@@ -51,7 +51,7 @@
     "graph": "Graph on the tile",
     "graph_hint": "Off: a tile of 2x2 or larger shows the moving radar map alone, as large as it fits. The graph stays on the card a tap opens, and on a screen without pictures.",
     "play": "Map plays",
-    "play_hint": "Which frames the tile's map plays by itself.",
+    "play_hint": "Which frames the tile's map plays by itself. Next hour, then still: every 15 minutes the map plays from now to an hour ahead once, then stays on now. Fewest pictures to load, so the least flicker on large screens. The others play all the time. Tap the tile for the full animation.",
     "play_all": "Past half hour and forecast",
     "play_forecast": "Forecast only",
     "play_still": "Stands still on now",
@@ -66,6 +66,7 @@
     "every": "Frames",
     "every_hint": "Every five minutes, or every ten: half as many pictures for the screen to fetch, so the map runs smoother on a slow network or a busy screen.",
     "every_5": "Every 5 minutes",
-    "every_10": "Every 10 minutes"
+    "every_10": "Every 10 minutes",
+    "play_hour": "Next hour, then still (smoothest)"
   }
 }

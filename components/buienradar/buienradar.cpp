@@ -38,6 +38,13 @@ static constexpr uint32_t LAG = 600;
 static constexpr int FRAMES = LAST_FRAME - FIRST_FRAME + 1;
 // The longest the map waits for a frame it asked before it tries the next one (a page out of sight, the app busy).
 static constexpr uint32_t WAIT_MS = 15000;
+// Play "Next hour, then still": every LOOP_EVERY_S the map plays from now to an hour ahead once, every ten minutes
+// (frames 0, 2 ... HOUR_LAST), and then stands on now again. Each frame is a picture to download, and a download is
+// what shifts the picture on a large RGB panel (the Waveshare 7B: the panel reads its lines from the same PSRAM the
+// picture is decoded into). A tile keeps one picture at a time, the screen frees the one before (picture_loader's
+// `forget`), so a loop cannot play from memory: playing it less often is what helps.
+static constexpr int HOUR_LAST = 12;
+static constexpr uint32_t LOOP_EVERY_S = 15 * 60;
 
 // The map: Buienradar's own background for its radar, the very area of the radar frames (longitude 0 to 10, latitude
 // 49.5 to 54.8, in Web Mercator), 1058 by 916 pixels as the frames are 1058 by 915. Its radar page names it
@@ -663,11 +670,11 @@ class Map {
 // The next frame to ask after `frame`: the next of first, first + step, first + 2 step ... (so every ten minutes still
 // passes now, frame 0), from `first` again after LAST_FRAME; frames the map found missing are passed over. `frame`
 // itself when every other is missing.
-static int next_frame(const Map &map, int frame, int first, int step) {
+static int next_frame(const Map &map, int frame, int first, int last, int step) {
   int f = std::max(frame, first);
   for (int tries = 0; tries < FRAMES; ++tries) {
     f = first + ((f - first) / step + 1) * step;
-    if (f > LAST_FRAME) f = first;
+    if (f > last) f = first;
     if (!map.missing(f)) return f;
   }
   return frame;
@@ -697,8 +704,11 @@ class RainTile : public tessera::Tile {
     if (typed_) set_place(lat, lon);
     else snprintf(forecast_.wait, sizeof(forecast_.wait), "%s", "not_filled");
     pace_ = std::max(1, std::min(10, c.options["pace"] | 2));
-    const std::string play = c.options["play"] | "all";
-    play_ = play == "still" ? Play::STILL : play == "forecast" ? Play::FORECAST : Play::ALL;
+    const std::string play = c.options["play"] | "hour";
+    play_ = play == "still"    ? Play::STILL
+          : play == "forecast" ? Play::FORECAST
+          : play == "all"      ? Play::ALL
+                               : Play::HOUR;
     // Every frame (five minutes) or every other (ten): half the rounds to the app for the same two and a half hours.
     const std::string every = c.options["every"] | "5";
     step_ = every == "10" ? 2 : 1;
@@ -800,14 +810,15 @@ class RainTile : public tessera::Tile {
     }
     // While Buienradar does not answer (the forecast is older), the map keeps the frames it has: the app still has
     // those, newer ones would not come and would leave the map blank.
-    const uint32_t newest = newest_ && forecast_.stale ? newest_
-                          : forecast_.radar            ? forecast_.radar
-                                                       : newest_frame(epoch);
+    latest_ = latest_ && forecast_.stale ? latest_
+            : forecast_.radar            ? forecast_.radar
+                                         : newest_frame(epoch);
+    const uint32_t newest = latest_;
     if (newest != newest_) {
-      // The frames move on by five minutes: the map keeps the moment it shows, now a frame earlier in the list.
+      // The frames move on: the map keeps the moment it shows, now a frame earlier in the list; the loop starts again.
       const uint32_t at = map_ ? map_view_.shown_time() : 0;
       newest_ = newest;
-      frame_ = at ? frame_of(newest_, at) : first();
+      frame_ = at && (play_ != Play::HOUR || looping_) ? frame_of(newest_, at) : first();
       if (frame_ < first()) frame_ = first();
       if (map_ && newest_) map_view_.ask(newest_, play_ == Play::STILL ? 0 : frame_);
       changed = true;
@@ -815,10 +826,19 @@ class RainTile : public tessera::Tile {
     // The map plays by itself: the next frame once this one has been on the glass `pace` seconds, twice as long on now
     // and on the last. Still while the card is open over it: the card plays the same frames, and two players would
     // halve the pace of both.
-    if (map_ && newest_ && play_ != Play::STILL && !plugin_->card_open) {
-      const uint32_t hold = static_cast<uint32_t>(pace_) * 1000u * ((frame_ == 0 || frame_ >= LAST_FRAME - step_ + 1) ? 2u : 1u);
+    // Next hour, then still: a round every LOOP_EVERY_S, once the map shows now; back on now after the last frame.
+    if (map_ && newest_ && play_ == Play::HOUR && !looping_ && !plugin_->card_open && map_view_.shown_time() &&
+        (!looped_at_ || epoch - looped_at_ >= LOOP_EVERY_S)) {
+      looping_ = true;
+      looped_at_ = epoch;
+    }
+    if (map_ && newest_ && play_ != Play::STILL && (play_ != Play::HOUR || looping_) && !plugin_->card_open) {
+      const uint32_t hold = static_cast<uint32_t>(pace_) * 1000u * ((frame_ == 0 || frame_ >= last() - step() + 1) ? 2u : 1u);
       if (map_view_.due(hold)) {
-        frame_ = next_frame(map_view_, frame_, first(), step_);
+        const int next = next_frame(map_view_, frame_, first(), last(), step());
+        // Next hour: a frame back at the start (also past a missing last one) ends the round, on now.
+        if (play_ == Play::HOUR && next <= frame_) looping_ = false;
+        frame_ = play_ == Play::HOUR && !looping_ ? 0 : next;
         map_view_.ask(newest_, frame_);
       }
     }
@@ -846,7 +866,7 @@ class RainTile : public tessera::Tile {
     plugin_->handoff.longitude = longitude_;
     plugin_->handoff.known = known_;
     const uint32_t at = map_ ? map_view_.shown_time() : 0;
-    plugin_->handoff.frame = at && newest_ ? frame_of(newest_, at) : 0;
+    plugin_->handoff.frame = at && latest_ ? frame_of(latest_, at) : 0;
     plugin_->handoff.pace = pace_;
     plugin_->handoff.step = step_;
     snprintf(plugin_->handoff.problem, sizeof(plugin_->handoff.problem), "%s", problem_);
@@ -855,9 +875,11 @@ class RainTile : public tessera::Tile {
   }
 
  private:
-  enum class Play : uint8_t { ALL, FORECAST, STILL };
+  enum class Play : uint8_t { ALL, FORECAST, STILL, HOUR };
 
   int first() const { return play_ == Play::ALL ? FIRST_FRAME : 0; }
+  int last() const { return play_ == Play::HOUR ? HOUR_LAST : LAST_FRAME; }
+  int step() const { return play_ == Play::HOUR ? 2 : step_; }
 
   // A place known now (typed, or the chosen entity's): whether Buienradar covers it, and the map's dot. Another place
   // starts with no forecast, so a forecast is never shown for the wrong place.
@@ -942,7 +964,10 @@ class RainTile : public tessera::Tile {
   uint32_t version_ = 0;
   char problem_[96] = {};   // why there is no forecast: the place lies outside Buienradar's map
   int pace_ = 2;
-  Play play_ = Play::ALL;
+  Play play_ = Play::HOUR;
+  bool looping_ = false;      // Next hour: playing its round now
+  uint32_t looped_at_ = 0;    // when the last round began
+  uint32_t latest_ = 0;       // the newest frame there is
   bool map_ = false, one_cell_ = false, fit_words_ = false;   // fit_words_: the words sized to their length
   bool top_words_ = false;                                    // at the top of their room, not in its middle
   int words_x_ = 0, words_y_ = 0;
@@ -1118,7 +1143,7 @@ class RadarCard : public tessera::Card {
     }
     // Playing: the next frame once this one has been on the glass `pace` seconds.
     if (has_map_ && playing_ && newest_ && map_view_.due(static_cast<uint32_t>(pace_) * 1000u)) {
-      frame_ = next_frame(map_view_, frame_, FIRST_FRAME, step_);
+      frame_ = next_frame(map_view_, frame_, FIRST_FRAME, LAST_FRAME, step_);
       map_view_.ask(newest_, frame_);   // the words follow once it shows (on_picture)
     }
     if (epoch / 60 != minute_) {
